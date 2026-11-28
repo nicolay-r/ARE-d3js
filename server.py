@@ -20,8 +20,9 @@ from arelight.pipelines.demo.labels.formatter import CustomLabelsFormatter
 from demo.d3js_graphs import D3jsGraphsBackendPipelineItem
 from demo.d3js_operations import D3jsGraphOperationsBackendPipelineItem
 from arelight.pipelines.result import PipelineResult
-from arelight.run.infer import create_infer_parser
+from arelight.run.infer import create_infer_parser, create_sentence_parser
 from arelight.run.utils import merge_dictionaries
+from arelight.utils import get_event_loop
 
 from demo.rows import iter_rows_from_files
 from arelight.run.utils_logger import TqdmToLogger
@@ -103,14 +104,6 @@ def _opt_int(options, key, default=None):
 
 with open(join(DEMO_DIR, "attitude.json"), encoding="utf-8") as handle:
     _ATTITUDE = json.load(handle)
-
-
-def _classify_attitude(row):
-    lowered = "" if row is None else str(row).lower()
-    for item in _ATTITUDE["classes"]:
-        if item["contains"] in lowered:
-            return item["value"]
-    return _ATTITUDE["default"]
 
 
 def inference_api_key():
@@ -301,6 +294,7 @@ def run_inference(filepath, options, progress=None):
 
         translate_provider = provider_path(_opt(options, "translate_provider"))
         translate_text = _opt(options, "translate_text")
+        event_loop = get_event_loop()
         translator_args = None
         if translate_provider and translate_text and ":" in str(translate_text):
             src, dest = str(translate_text).split(":", 1)
@@ -309,6 +303,9 @@ def run_inference(filepath, options, progress=None):
                 "src": src,
                 "dest": dest,
             }
+
+        parser_spec = str(_opt(options, "sentence_parser", "nltk:english"))
+        parser_framework, parser_language = parser_spec.split(":", 1)
 
         collection_target_func = lambda data_type: join(
             output_dir, "-".join([collection_name, data_type.name.lower()]))
@@ -324,11 +321,11 @@ def run_inference(filepath, options, progress=None):
         pipeline, settings = create_inference_pipeline(
             rows_iter=named_rows(),
             sampling_args={
-                "sentence_parser": _opt(options, "sentence_parser", "nltk:english"),
                 "terms_per_context": _opt_int(options, "terms_per_context", 50),
                 "docs_limit": _opt_int(options, "docs_limit", None),
                 "synonyms_filepath": _opt(options, "synonyms_filepath"),
             },
+            sentence_parser=create_sentence_parser(framework=parser_framework, language=parser_language),
             predict_table_name=PREDICT_TABLE,
             collection_target_func=collection_target_func,
             translator_args=translator_args,
@@ -339,18 +336,19 @@ def run_inference(filepath, options, progress=None):
                 "chunk_limit": 128,
             },
             inference_args={
-                "model": _opt(options, "inference_model_name"),
+                "model_name": _opt(options, "inference_model_name"),
                 "class_name": provider_path(_opt(options, "inference_filename")),
-                "api_key": inference_api_key(),
-                "writer": _opt(options, "inference_writer", "sqlite3"),
                 "task_kwargs": {
                     "schema": _ATTITUDE["schema"],
-                    "classify_func": _classify_attitude,
                     "labels_fmt": _ATTITUDE["labels_fmt"],
                 },
             },
+            writer_args={
+                "writer": _opt(options, "inference_writer", "sqlite3"),
+            },
             tqdm_log_out=TqdmToLogger(logger),
             batch_size=_opt_int(options, "batch_size", 1),
+            event_loop=event_loop,
         )
         pipeline += [
             D3jsGraphsBackendPipelineItem(graph_min_links=1, weights=True),

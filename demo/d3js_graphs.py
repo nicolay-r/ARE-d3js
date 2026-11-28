@@ -11,7 +11,8 @@ from arekit.common.pipeline.items.base import BasePipelineItem
 from arelight.arekit.api.data_type import DataType
 from arelight.arekit.parsed_row_service import ParsedSampleRowExtraService
 from arelight.backend.d3js.relations_graph_builder import make_graph_from_relations_array
-from arelight.predict.provider import BasePredictProvider
+from arelight.predict.header import PredictHeader
+from arelight.predict.provider import IntPredictProvider
 
 logger = logging.getLogger(__name__)
 
@@ -74,9 +75,11 @@ class D3jsGraphsBackendPipelineItem(BasePipelineItem):
         samples = samples_io.Reader.read(samples_filepath)
 
         # Reading labels.
-        uint_labels_iter = BasePredictProvider.iter_from_storage(
+        uint_labels = [labels_scaler.label_to_uint(label) for label in labels_scaler.ordered_suppoted_labels()]
+        uint_labels_iter = IntPredictProvider.iter_from_storage(
             predict_data=predict_storage,
-            uint_labels=[labels_scaler.label_to_uint(label) for label in labels_scaler.ordered_suppoted_labels()],
+            uint_labels=uint_labels,
+            label_columns=PredictHeader.create_header(uint_labels=uint_labels, create_id=False),
             keep_ind=False)
 
         labels = list(map(lambda item: labels_fmt.label_to_str(labels_scaler.uint_to_label(item)), uint_labels_iter))
