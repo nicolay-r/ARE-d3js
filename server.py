@@ -6,7 +6,6 @@ from os.path import basename, join
 from threading import Lock
 
 from arekit.common.pipeline.base import BasePipelineLauncher
-from bulk_chain.core.utils import dynamic_init
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -290,7 +289,6 @@ def run_inference(filepath, options, progress=None):
 
         ner_types = _opt(options, "ner_types")
         ner_type_set = None if ner_types is None else set(str(ner_types).split("|"))
-        ner_model = dynamic_init(class_filepath=provider_path(_opt(options, "ner_provider")))
 
         translate_provider = provider_path(_opt(options, "translate_provider"))
         translate_text = _opt(options, "translate_text")
@@ -299,7 +297,7 @@ def run_inference(filepath, options, progress=None):
         if translate_provider and translate_text and ":" in str(translate_text):
             src, dest = str(translate_text).split(":", 1)
             translator_args = {
-                "model": dynamic_init(class_filepath=translate_provider)(),
+                "provider": translate_provider,
                 "src": src,
                 "dest": dest,
             }
@@ -324,21 +322,22 @@ def run_inference(filepath, options, progress=None):
                 "terms_per_context": _opt_int(options, "terms_per_context", 50),
                 "docs_limit": _opt_int(options, "docs_limit", None),
                 "synonyms_filepath": _opt(options, "synonyms_filepath"),
+                "sentence_parser": create_sentence_parser(framework=parser_framework, language=parser_language),
             },
-            sentence_parser=create_sentence_parser(framework=parser_framework, language=parser_language),
             predict_table_name=PREDICT_TABLE,
             collection_target_func=collection_target_func,
             translator_args=translator_args,
             ner_args={
-                "model": ner_model(model=_opt(options, "ner_model_name")),
+                "provider": (provider_path(_opt(options, "ner_provider")),
+                             {"model": _opt(options, "ner_model_name")}),
                 "obj_filter": None if ner_type_set is None else (
                     lambda s_obj, accepted=ner_type_set: s_obj.ObjectType in accepted),
                 "chunk_limit": 128,
             },
             inference_args={
-                "model_name": _opt(options, "inference_model_name"),
-                "class_name": provider_path(_opt(options, "inference_filename")),
-                "task_kwargs": {
+                "provider": (provider_path(_opt(options, "inference_filename")),
+                             {"model_name": _opt(options, "inference_model_name")}),
+                "settings": {
                     "schema": _ATTITUDE["schema"],
                     "labels_fmt": _ATTITUDE["labels_fmt"],
                 },
