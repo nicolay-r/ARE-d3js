@@ -11,14 +11,16 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
-from arelight.api import create_inference_pipeline
-from arelight.arekit.sample_service import AREkitSamplesService
+from arelight.api import _iter_saved_opinions, create_inference_pipeline
+from arelight.arekit.samples_io import CustomSamplesIO
 from arelight.backend.d3js.relations_graph_operations import OP_DIFFERENCE, OP_INTERSECTION, OP_UNION
 from arelight.backend.d3js.utils_graph import load_graph
 from arelight.pipelines.demo.labels.formatter import CustomLabelsFormatter
+from arelight.pipelines.demo.labels.scalers import CustomLabelScaler
 from demo.d3js_graphs import D3jsGraphsBackendPipelineItem
 from demo.d3js_operations import D3jsGraphOperationsBackendPipelineItem
 from arelight.pipelines.result import PipelineResult
+from arelight.readers.sqlite import SQliteReader
 from arelight.run.infer import create_infer_parser, create_sentence_parser
 from arelight.run.utils import merge_dictionaries
 from arelight.utils import get_event_loop
@@ -52,17 +54,32 @@ SETTINGS = {
 }
 
 
+def _empty_data_status():
+    return {"server": {"port": 8000}, "data": {}}
+
+
 def _ensure_data_status():
-    os.makedirs(_OUTPUT_DIR, exist_ok=True)
+    os.makedirs(os.path.dirname(data_status_file) or ".", exist_ok=True)
     if os.path.isfile(data_status_file):
         return
     with open(data_status_file, "w") as handle:
-        json.dump({"server": {"port": 8000}, "data": {}}, handle, indent=4)
+        json.dump(_empty_data_status(), handle, indent=4)s
+
+
+def _load_data_status():
+    _ensure_data_status()
+    with open(data_status_file, "r") as handle:
+        return json.load(handle)
+
+
+def _save_data_status(data_status):
+    os.makedirs(os.path.dirname(data_status_file) or ".", exist_ok=True)
+    with open(data_status_file, "w") as handle:
+        json.dump(data_status, handle, indent=4)
 
 
 _ensure_data_status()
-with open(data_status_file, "r") as handle:
-    SETTINGS["port"] = json.load(handle)["server"]["port"]
+SETTINGS["port"] = _load_data_status()["server"]["port"]
 
 setup_preset(predefined_args=SETTINGS["arelight_args"], preset=UI_INFER_PRESETS["russian"],
              ignored_params=CONSTANT_INFER_IGNORE_PARAMS)
@@ -103,6 +120,14 @@ def _opt_int(options, key, default=None):
 
 with open(join(DEMO_DIR, "attitude.json"), encoding="utf-8") as handle:
     _ATTITUDE = json.load(handle)
+
+
+def _labels_scaler(labels_fmt):
+    """ Map the attitude prompt integers onto label objects for the graph. """
+    return CustomLabelScaler(**{
+        name: int(value)
+        for name, value in (item.split(":") for item in labels_fmt.split(","))
+    })
 
 
 def inference_api_key():
@@ -184,18 +209,15 @@ def __get_html_template__():
 def __set_data_status__(filename, data):
     filename = basename(filename)
     with _status_lock:
-        with open(data_status_file, "r") as handle:
-            data_status = json.load(handle)
+        data_status = _load_data_status()
         data_status["data"][filename] = data
-        with open(data_status_file, "w") as handle:
-            json.dump(data_status, handle, indent=4)
+        _save_data_status(data_status)
 
 
 def __get_data_status__(filename):
     filename = basename(filename)
     with _status_lock:
-        with open(data_status_file, "r") as handle:
-            return json.load(handle)["data"][filename]
+        return _load_data_status()["data"][filename]
 
 
 def __update_data_status__(filename, status):
@@ -207,8 +229,7 @@ def __update_data_status__(filename, status):
 
 def get_all_data_status():
     with _status_lock:
-        with open(data_status_file, "r") as handle:
-            return json.load(handle)["data"]
+        return _load_data_status()["data"]
 
 
 def _graph_path(name):
@@ -357,6 +378,7 @@ def run_inference(filepath, options, progress=None):
         label_names = consts["d3js_label_names"]
         label_fmt = {a: v for a, v in map(lambda item: item.split(":"), label_names.split(","))}
         settings.append({
+            "labels_scaler": _labels_scaler(_ATTITUDE["labels_fmt"]),
             "labels_formatter": CustomLabelsFormatter(**label_fmt),
             "d3js_collection_name": collection_name,
             "d3js_collection_description": collection_name,
@@ -438,11 +460,42 @@ async def get_graph_data(request: Request, file: str = None, layout: str = None)
     return loaded
 
 
+def _detail_record(opinion, labels_fmt, labels_scaler):
+    """ Shape a saved opinion into the card the details view renders. """
+    label = opinion["label"]
+    return {
+        "filename": str(opinion["doc_id"]).split(":")[0],
+        "text": str(opinion["text"]).split(),
+        "s_val": opinion["source"],
+        "t_val": opinion["target"],
+        "s_type": opinion["source_type"],
+        "t_type": opinion["target_type"],
+        "label": None if label is None else labels_fmt.label_to_str(labels_scaler.uint_to_label(int(label))),
+    }
+
+
+def _iter_detail_records(sqlite_stem, labels_fmt, labels_scaler):
+    samples_io = CustomSamplesIO(
+        create_target_func=lambda data_type: sqlite_stem,
+        reader=SQliteReader(table_name="contents"))
+    opinions = _iter_saved_opinions(PipelineResult({
+        "predict_filepath": sqlite_stem + ".sqlite",
+        "predict_reader": SQliteReader(table_name=PREDICT_TABLE),
+        "samples_io": samples_io,
+    }))
+    for opinion in opinions:
+        yield _detail_record(opinion, labels_fmt, labels_scaler)
+
+
 @app.post("/details")
 async def get_details(request: Request):
     data = await request.json()
     links = data.get("links") or []
     basis = data.get("basis") or []
+    label_names = SETTINGS["arelight_const_args"]["d3js_label_names"]
+    label_fmt = {name: value for name, value in (item.split(":") for item in label_names.split(","))}
+    labels_fmt = CustomLabelsFormatter(**label_fmt)
+    labels_scaler = _labels_scaler(_ATTITUDE["labels_fmt"])
     results = []
     for filename in basis:
         conditions = []
@@ -474,12 +527,10 @@ async def get_details(request: Request):
                     return True
             return False
 
-        data_it = AREkitSamplesService.iter_samples_and_predict_sqlite3(
-            sqlite_filepath=join(_output_dir(), filename + "-test"),
-            samples_table_name="contents",
-            predict_table_name=PREDICT_TABLE,
-            filter_record_func=filter_records)
-        results.extend(list(data_it))
+        sqlite_stem = join(_output_dir(), filename + "-test")
+        results.extend(
+            record for record in _iter_detail_records(sqlite_stem, labels_fmt, labels_scaler)
+            if filter_records(record))
     return {"results": results}
 
 
