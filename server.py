@@ -20,10 +20,11 @@ from arelight.pipelines.demo.labels.scalers import CustomLabelScaler
 from demo.d3js_graphs import D3jsGraphsBackendPipelineItem
 from demo.d3js_operations import D3jsGraphOperationsBackendPipelineItem
 from arelight.pipelines.result import PipelineResult
+from arelight.readers.csv_pd import PandasCsvReader
 from arelight.readers.sqlite import SQliteReader
 from arelight.run.infer import create_infer_parser, create_sentence_parser
 from arelight.run.utils import merge_dictionaries
-from arelight.utils import get_event_loop
+from arelight.utils import get_event_loop, init_provider
 
 from demo.rows import iter_rows_from_files
 from arelight.run.utils_logger import TqdmToLogger
@@ -35,7 +36,6 @@ from utils import CUR_DIR, do_format, extract, setup_preset
 DEMO_DIR = join(CUR_DIR, "demo")
 load_dotenv(join(DEMO_DIR, ".env"))
 
-PREDICT_TABLE = "bulk_chain"
 _status_lock = Lock()
 _OUTPUT_DIR = join(CUR_DIR, CONSTANT_INFER_PARAMS["output_template"])
 data_status_file = join(_OUTPUT_DIR, "data_status.json")
@@ -63,7 +63,7 @@ def _ensure_data_status():
     if os.path.isfile(data_status_file):
         return
     with open(data_status_file, "w") as handle:
-        json.dump(_empty_data_status(), handle, indent=4)s
+        json.dump(_empty_data_status(), handle, indent=4)
 
 
 def _load_data_status():
@@ -83,6 +83,12 @@ SETTINGS["port"] = _load_data_status()["server"]["port"]
 
 setup_preset(predefined_args=SETTINGS["arelight_args"], preset=UI_INFER_PRESETS["russian"],
              ignored_params=CONSTANT_INFER_IGNORE_PARAMS)
+_writer_choices = SETTINGS["arelight_args"].get("inference_writer", {}).get("list")
+if isinstance(_writer_choices, list) and "sqlite3" not in _writer_choices:
+    _writer_choices.append("sqlite3")
+
+_PREDICT_TABLE = "predict"
+_SQLITE_WRITERS = {"sqlite", "sqlite3"}
 
 app = FastAPI(title="ARElight")
 app.add_middleware(
@@ -128,6 +134,28 @@ def _labels_scaler(labels_fmt):
         name: int(value)
         for name, value in (item.split(":") for item in labels_fmt.split(","))
     })
+
+
+def _is_sqlite_writer(kind):
+    return str(kind) in _SQLITE_WRITERS
+
+
+def _predict_output(options, log_out):
+    """ Writer, reader, and file extension for the selected inference output. """
+    provider = init_provider(join(PROVIDERS_DIR, "int_predict.py"))
+    kind = _opt(options, "inference_writer", "tsv")
+    if _is_sqlite_writer(kind):
+        return {
+            "writer": init_provider(
+                join(PROVIDERS_DIR, "sqlite3_writer.py"),
+                table_name=_PREDICT_TABLE,
+                log_out=log_out),
+            "reader": init_provider(
+                join(PROVIDERS_DIR, "sqlite3_reader.py"),
+                table_name=_PREDICT_TABLE),
+            "provider": provider,
+        }, ".sqlite"
+    return {"writer": "tsv", "provider": provider}, ".tsv.gz"
 
 
 def inference_api_key():
@@ -337,16 +365,18 @@ def run_inference(filepath, options, progress=None):
                 row["id"] = ":".join([collection_name, str(index)])
                 yield row
 
+        tqdm_log_out = TqdmToLogger(logger)
+        writer_args, predict_extension = _predict_output(options, tqdm_log_out)
         pipeline, settings = create_inference_pipeline(
             rows_iter=named_rows(),
             sampling_args={
                 "terms_per_context": _opt_int(options, "terms_per_context", 50),
                 "docs_limit": _opt_int(options, "docs_limit", None),
                 "synonyms_filepath": _opt(options, "synonyms_filepath"),
-                "sentence_parser": create_sentence_parser(framework=parser_framework, language=parser_language),
+                "parser": create_sentence_parser(framework=parser_framework, language=parser_language),
+                "collection_target_func": collection_target_func,
             },
-            predict_table_name=PREDICT_TABLE,
-            collection_target_func=collection_target_func,
+            predict_filepath=join(output_dir, "-".join([collection_name, "test"])) + predict_extension,
             translator_args=translator_args,
             ner_args={
                 "provider": (provider_path(_opt(options, "ner_provider")),
@@ -363,10 +393,8 @@ def run_inference(filepath, options, progress=None):
                     "labels_fmt": _ATTITUDE["labels_fmt"],
                 },
             },
-            writer_args={
-                "writer": _opt(options, "inference_writer", "sqlite3"),
-            },
-            tqdm_log_out=TqdmToLogger(logger),
+            writer_args=writer_args,
+            tqdm_log_out=tqdm_log_out,
             batch_size=_opt_int(options, "batch_size", 1),
             event_loop=event_loop,
         )
@@ -463,6 +491,7 @@ async def get_graph_data(request: Request, file: str = None, layout: str = None)
 def _detail_record(opinion, labels_fmt, labels_scaler):
     """ Shape a saved opinion into the card the details view renders. """
     label = opinion["label"]
+    mapped = None if label is None else labels_scaler.uint_to_label(int(label))
     return {
         "filename": str(opinion["doc_id"]).split(":")[0],
         "text": str(opinion["text"]).split(),
@@ -470,17 +499,17 @@ def _detail_record(opinion, labels_fmt, labels_scaler):
         "t_val": opinion["target"],
         "s_type": opinion["source_type"],
         "t_type": opinion["target_type"],
-        "label": None if label is None else labels_fmt.label_to_str(labels_scaler.uint_to_label(int(label))),
+        "label": None if mapped is None else labels_fmt.label_to_str(mapped),
     }
 
 
-def _iter_detail_records(sqlite_stem, labels_fmt, labels_scaler):
+def _iter_detail_records(sqlite_stem, predict_path, predict_reader, labels_fmt, labels_scaler):
     samples_io = CustomSamplesIO(
         create_target_func=lambda data_type: sqlite_stem,
         reader=SQliteReader(table_name="contents"))
     opinions = _iter_saved_opinions(PipelineResult({
-        "predict_filepath": sqlite_stem + ".sqlite",
-        "predict_reader": SQliteReader(table_name=PREDICT_TABLE),
+        "predict_filepath": predict_path,
+        "predict_reader": predict_reader,
         "samples_io": samples_io,
     }))
     for opinion in opinions:
@@ -509,8 +538,20 @@ async def get_details(request: Request):
                 "filename": filename,
             })
 
-        sqlite_path = join(_output_dir(), filename + "-test.sqlite")
-        if not os.path.exists(sqlite_path):
+        try:
+            stored_kind = __get_data_status__(filename).get("inference_writer", "tsv")
+        except KeyError:
+            stored_kind = "tsv"
+        sqlite_stem = join(_output_dir(), filename + "-test")
+        sqlite_path = sqlite_stem + ".sqlite"
+        if _is_sqlite_writer(stored_kind):
+            predict_path = sqlite_path
+            predict_reader = init_provider(
+                join(PROVIDERS_DIR, "sqlite3_reader.py"), table_name=_PREDICT_TABLE)
+        else:
+            predict_path = sqlite_stem + ".tsv.gz"
+            predict_reader = PandasCsvReader(compression="infer")
+        if not os.path.exists(sqlite_path) or not os.path.exists(predict_path):
             continue
 
         def filter_records(record, expected=conditions):
@@ -527,9 +568,9 @@ async def get_details(request: Request):
                     return True
             return False
 
-        sqlite_stem = join(_output_dir(), filename + "-test")
         results.extend(
-            record for record in _iter_detail_records(sqlite_stem, labels_fmt, labels_scaler)
+            record for record in _iter_detail_records(
+                sqlite_stem, predict_path, predict_reader, labels_fmt, labels_scaler)
             if filter_records(record))
     return {"results": results}
 

@@ -27,7 +27,7 @@ UI_INFER_PRESETS = {
         "translate_text": "auto:ru",
         "inference_filename": join(PROVIDERS_DIR, "replicate_104.py"),
         "inference_model_name": "meta/meta-llama-3-70b-instruct",
-        "inference_writer": "sqlite3",
+        "inference_writer": "tsv",
         "csv_sep": ",",
         "csv_column": "text",
     }

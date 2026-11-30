@@ -11,7 +11,7 @@ from arekit.common.pipeline.items.base import BasePipelineItem
 from arelight.arekit.api.data_type import DataType
 from arelight.arekit.parsed_row_service import ParsedSampleRowExtraService
 from arelight.backend.d3js.relations_graph_builder import make_graph_from_relations_array
-from arelight.predict.provider import IntPredictProvider
+from demo.providers.int_predict import IntPredictProvider
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +41,10 @@ class D3jsGraphsBackendPipelineItem(BasePipelineItem):
             _, sample_row = row_data
             parsed_row = ParsedSampleRow(sample_row, columns_fmts=columns_fmts, no_value_func=lambda: None)
             label = labels[ind]
+
+            # An unclassified reply is stored as None and stays off the graph.
+            if label is None:
+                continue
 
             if labels_filter_func is not None and not labels_filter_func(label):
                 continue
@@ -78,7 +82,13 @@ class D3jsGraphsBackendPipelineItem(BasePipelineItem):
             predict_data=predict_storage,
             keep_ind=False)
 
-        labels = list(map(lambda item: labels_fmt.label_to_str(labels_scaler.uint_to_label(item)), uint_labels_iter))
+        labels = []
+        for item in uint_labels_iter:
+            if item is None:
+                labels.append(None)
+                continue
+            mapped = labels_scaler.uint_to_label(item)
+            labels.append(None if mapped is None else labels_fmt.label_to_str(mapped))
 
         graph = make_graph_from_relations_array(
             graph_name=collection_name,

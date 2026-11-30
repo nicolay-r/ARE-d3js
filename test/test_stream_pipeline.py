@@ -81,15 +81,15 @@ class TestStreamPipeline(unittest.TestCase):
         self.assertFalse(token in status_text, "data_status.json contains API_TOKEN")
 
         database = join(self._output, stem + "-test.sqlite")
+        predicted = join(self._output, stem + "-test.tsv.gz")
         self.assertTrue(os.path.isfile(database), database)
+        self.assertTrue(os.path.isfile(predicted), predicted)
         connection = sqlite3.connect(database)
         try:
             contents = connection.execute("SELECT COUNT(*) FROM contents").fetchone()[0]
-            predicted = connection.execute("SELECT COUNT(*) FROM bulk_chain").fetchone()[0]
         finally:
             connection.close()
         self.assertGreater(contents, 0)
-        self.assertGreater(predicted, 0)
 
         for folder in ("force", "radial"):
             graph_path = join(self._output, folder, stem + ".json")
