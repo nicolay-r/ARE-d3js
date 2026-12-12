@@ -7,20 +7,23 @@ from threading import Lock
 
 from arekit.common.pipeline.base import BasePipelineLauncher
 from arekit.common.pipeline.context import PipelineContext
+from arelight.pipelines.launcher import InDepthPipelineLauncher
+from arelight.arelight.arelight.arekit.api.data_type import DataType
+from arelight.arelight.arelight.pipelines.opinions import opinion_from_row
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
-from arelight.api import _iter_saved_opinions, create_inference_pipeline
+from arelight.api import create_inference_pipeline
 from arelight.arekit.samples_io import CustomSamplesIO
 from arelight.backend.d3js.relations_graph_operations import OP_DIFFERENCE, OP_INTERSECTION, OP_UNION
 from arelight.backend.d3js.utils_graph import load_graph
 from arelight.pipelines.demo.labels.formatter import CustomLabelsFormatter
+from demo.csv_pd import PandasCsvReader
 from demo.label_scaler import CustomLabelScaler
 from demo.d3js_graphs import D3jsGraphsBackendPipelineItem
 from demo.d3js_operations import D3jsGraphOperationsBackendPipelineItem
-from arelight.readers.csv_pd import PandasCsvReader
 from arelight.readers.sqlite import SQliteReader
 from arelight.run.infer import create_infer_parser, create_sentence_parser
 from arelight.run.utils import merge_dictionaries
@@ -270,9 +273,10 @@ def _graph_path(name):
 def run_operation(path_a, path_b, operation, collection_name, description):
     label_names = SETTINGS["arelight_const_args"]["d3js_label_names"]
     label_fmt = {a: v for a, v in map(lambda item: item.split(":"), label_names.split(","))}
-    BasePipelineLauncher.run(
+    yield from InDepthPipelineLauncher.run(
         pipeline=[D3jsGraphOperationsBackendPipelineItem()],
         pipeline_ctx=PipelineContext({
+            "result": [None],
             "labels_formatter": CustomLabelsFormatter(**label_fmt),
             "d3js_graph_output_dir": _output_dir(),
             "d3js_collection_description": description,
@@ -280,8 +284,7 @@ def run_operation(path_a, path_b, operation, collection_name, description):
             "d3js_graph_b": load_graph(path_b),
             "d3js_graph_operations": operation,
             "d3js_collection_name": collection_name,
-        }),
-        has_input=False)
+        }))
 
 
 def _combine_graphs(names, label):
@@ -290,7 +293,8 @@ def _combine_graphs(names, label):
         return paths[0]
     current = paths[0]
     for index, nxt in enumerate(paths[1:], start=1):
-        run_operation(current, nxt, OP_UNION, label, label)
+        for _ in run_operation(current, nxt, OP_UNION, label, label):
+            pass
         current = _graph_path(label)
     return current
 
@@ -367,6 +371,8 @@ def run_inference(filepath, options, progress=None):
 
         tqdm_log_out = TqdmToLogger(logger)
         writer_args, predict_extension = _predict_output(options, tqdm_log_out)
+        inference_writer = writer_args.get("writer", "tsv")
+        predict_reader = PandasCsvReader(compression="infer") if isinstance(inference_writer, str) else writer_args["reader"]
         pipeline, settings = create_inference_pipeline(
             rows_iter=named_rows(),
             sampling_args={
@@ -393,16 +399,10 @@ def run_inference(filepath, options, progress=None):
                     "labels_fmt": _ATTITUDE["labels_fmt"],
                 },
             },
-            writer_args=writer_args,
             tqdm_log_out=tqdm_log_out,
             batch_size=_opt_int(options, "batch_size", 1),
             event_loop=event_loop,
         )
-        pipeline += [
-            D3jsGraphsBackendPipelineItem(graph_min_links=1, weights=True),
-            D3jsGraphOperationsBackendPipelineItem(),
-        ]
-
         label_names = consts["d3js_label_names"]
         label_fmt = {a: v for a, v in map(lambda item: item.split(":"), label_names.split(","))}
         settings.append({
@@ -411,12 +411,23 @@ def run_inference(filepath, options, progress=None):
             "d3js_collection_name": collection_name,
             "d3js_collection_description": collection_name,
             "d3js_graph_output_dir": output_dir,
+            "predict_reader": predict_reader,
         })
 
         report("Sampling and inference")
+        pipeline_ctx = PipelineContext(merge_dictionaries(settings))
+        for _ in InDepthPipelineLauncher.run(
+                pipeline=pipeline,
+                pipeline_ctx=pipeline_ctx,
+                src_key="doc_ids",
+                batch_size=pipeline_ctx.provide("batch_size")):
+            pass
         BasePipelineLauncher.run(
-            pipeline=pipeline,
-            pipeline_ctx=PipelineContext(merge_dictionaries(settings)),
+            pipeline=[
+                D3jsGraphsBackendPipelineItem(graph_min_links=1, weights=True),
+                D3jsGraphOperationsBackendPipelineItem(),
+            ],
+            pipeline_ctx=pipeline_ctx,
             has_input=False)
         report("Graphs saved for {0}".format(collection_name))
         __update_data_status__(collection_name, "completed")
@@ -503,16 +514,30 @@ def _detail_record(opinion, labels_fmt, labels_scaler):
     }
 
 
+def _iter_saved_opinions(pipeline_ctx):
+    """ Read sampled pairs and the labels written for them. """
+    predict_storage = pipeline_ctx.provide("predict_reader").read(pipeline_ctx.provide("predict_filepath"))
+    samples_io = pipeline_ctx.provide("samples_io")
+    samples = samples_io.Reader.read(samples_io.create_target(data_type=DataType.Test))
+    labels_by_id = {
+        str(row[const.ID]): row["label_uint"]
+        for _, row in predict_storage
+    }
+
+    for _, sample_row in samples:
+        yield opinion_from_row(sample_row, labels_by_id.get(str(sample_row.get(const.ID))))
+
+
 def _iter_detail_records(sqlite_stem, predict_path, predict_reader, labels_fmt, labels_scaler):
     samples_io = CustomSamplesIO(
         create_target_func=lambda data_type: sqlite_stem,
         reader=SQliteReader(table_name="contents"))
-    opinions = _iter_saved_opinions(PipelineContext({
+    opinions_it = _iter_saved_opinions(PipelineContext({
         "predict_filepath": predict_path,
         "predict_reader": predict_reader,
         "samples_io": samples_io,
     }))
-    for opinion in opinions:
+    for opinion in opinions_it:
         yield _detail_record(opinion, labels_fmt, labels_scaler)
 
 
@@ -594,7 +619,9 @@ def _run_posted_operation(payload):
     path_a = _combine_graphs(a_names, "temporary_A")
     path_b = _combine_graphs(b_names, "temporary_B")
     description = "___".join(["+".join(a_names), op_name, "+".join(b_names)])
-    run_operation(path_a, path_b, op_name, new_name, description)
+    # TODO. This is where we have to send notifications about the progress.
+    for _ in run_operation(path_a, path_b, op_name, new_name, description):
+        pass
     __set_data_status__(new_name, {"data_status": "completed", "operation": op_name})
     return {"status": "completed", "name": new_name}
 
