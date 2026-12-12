@@ -17,7 +17,7 @@ from arelight.arekit.samples_io import CustomSamplesIO
 from arelight.backend.d3js.relations_graph_operations import OP_DIFFERENCE, OP_INTERSECTION, OP_UNION
 from arelight.backend.d3js.utils_graph import load_graph
 from arelight.pipelines.demo.labels.formatter import CustomLabelsFormatter
-from arelight.pipelines.demo.labels.scalers import CustomLabelScaler
+from demo.label_scaler import CustomLabelScaler
 from demo.d3js_graphs import D3jsGraphsBackendPipelineItem
 from demo.d3js_operations import D3jsGraphOperationsBackendPipelineItem
 from arelight.readers.csv_pd import PandasCsvReader
