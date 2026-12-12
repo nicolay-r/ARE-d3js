@@ -6,6 +6,7 @@ from os.path import basename, join
 from threading import Lock
 
 from arekit.common.pipeline.base import BasePipelineLauncher
+from arekit.common.pipeline.context import PipelineContext
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -19,7 +20,6 @@ from arelight.pipelines.demo.labels.formatter import CustomLabelsFormatter
 from arelight.pipelines.demo.labels.scalers import CustomLabelScaler
 from demo.d3js_graphs import D3jsGraphsBackendPipelineItem
 from demo.d3js_operations import D3jsGraphOperationsBackendPipelineItem
-from arelight.pipelines.result import PipelineResult
 from arelight.readers.csv_pd import PandasCsvReader
 from arelight.readers.sqlite import SQliteReader
 from arelight.run.infer import create_infer_parser, create_sentence_parser
@@ -272,7 +272,7 @@ def run_operation(path_a, path_b, operation, collection_name, description):
     label_fmt = {a: v for a, v in map(lambda item: item.split(":"), label_names.split(","))}
     BasePipelineLauncher.run(
         pipeline=[D3jsGraphOperationsBackendPipelineItem()],
-        pipeline_ctx=PipelineResult({
+        pipeline_ctx=PipelineContext({
             "labels_formatter": CustomLabelsFormatter(**label_fmt),
             "d3js_graph_output_dir": _output_dir(),
             "d3js_collection_description": description,
@@ -416,7 +416,7 @@ def run_inference(filepath, options, progress=None):
         report("Sampling and inference")
         BasePipelineLauncher.run(
             pipeline=pipeline,
-            pipeline_ctx=PipelineResult(merge_dictionaries(settings)),
+            pipeline_ctx=PipelineContext(merge_dictionaries(settings)),
             has_input=False)
         report("Graphs saved for {0}".format(collection_name))
         __update_data_status__(collection_name, "completed")
@@ -507,7 +507,7 @@ def _iter_detail_records(sqlite_stem, predict_path, predict_reader, labels_fmt, 
     samples_io = CustomSamplesIO(
         create_target_func=lambda data_type: sqlite_stem,
         reader=SQliteReader(table_name="contents"))
-    opinions = _iter_saved_opinions(PipelineResult({
+    opinions = _iter_saved_opinions(PipelineContext({
         "predict_filepath": predict_path,
         "predict_reader": predict_reader,
         "samples_io": samples_io,
