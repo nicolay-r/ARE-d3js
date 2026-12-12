@@ -8,8 +8,8 @@ from threading import Lock
 from arekit.common.pipeline.base import BasePipelineLauncher
 from arekit.common.pipeline.context import PipelineContext
 from arelight.pipelines.launcher import InDepthPipelineLauncher
-from arelight.arelight.arelight.arekit.api.data_type import DataType
-from arelight.arelight.arelight.pipelines.opinions import opinion_from_row
+from arelight.arekit.api.data_type import DataType
+from arelight.pipelines.opinions import opinion_from_row
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
