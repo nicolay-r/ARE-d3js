@@ -64,11 +64,13 @@ class TestFastAPIServer(unittest.TestCase):
         self.assertTrue(os.path.isfile(resolved))
         self.assertTrue(server.provider_path("providers/googletrans_402.py").endswith("/demo/providers/gt_402.py"))
         self.assertTrue(server.provider_path("providers/replicate_104.py").endswith("/demo/providers/replicate_104.py"))
+        self.assertTrue(os.path.isfile(join(WEB_ROOT, "demo", "nltk_provider.py")))
 
     def test_index_lists_pipeline_fields(self):
         response = self.client.get("/")
         self.assertEqual(response.status_code, 200)
         self.assertIn("sentence_parser", response.text)
+        self.assertIn("nltk:russian", response.text)
         self.assertIn("terms_per_context", response.text)
         self.assertIn("Эммануэль Макрон", response.text)
         self.assertIn(">Upload<", response.text)
@@ -78,6 +80,10 @@ class TestFastAPIServer(unittest.TestCase):
         self.assertNotIn("//get_graph_data", response.text)
         self.assertIn("showCompletedDataset(payload.collection)", response.text)
         self.assertIn("import_progress", response.text)
+        self.assertIn("setStageProgress", response.text)
+        self.assertIn("stagePercent", response.text)
+        self.assertIn("operation_progress", response.text)
+        self.assertIn("readEventStream", response.text)
         self.assertIn("text/html", response.headers["content-type"])
 
     def test_inference_api_reads_env_placeholder(self):
@@ -108,6 +114,32 @@ class TestFastAPIServer(unittest.TestCase):
             return stem
 
         server.run_inference = fake_run
+
+    def test_stage_progress_is_streamed(self):
+        def fake_run(filepath, options, progress=None):
+            progress({
+                "stage": "inference",
+                "index": 0,
+                "batch_count": 1,
+                "done": 2,
+                "total": 5,
+            })
+            stem = os.path.splitext(os.path.basename(filepath))[0]
+            server.__update_data_status__(stem, "completed")
+            return stem
+
+        server.run_inference = fake_run
+        response = self.client.post(
+            "/stream-with-post",
+            data={"text": "One sentence.", "dataset_name": "stage-demo"},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn("event: progress", response.text)
+        self.assertIn('"stage": "inference"', response.text)
+        self.assertIn('"index": 0', response.text)
+        self.assertIn('"batch_count": 1', response.text)
+        self.assertIn('"done": 2', response.text)
+        self.assertIn('"total": 5', response.text)
 
     def test_upload_streams_progress(self):
         seen = {}
@@ -156,8 +188,12 @@ class TestFastAPIServer(unittest.TestCase):
             "operation": {"A": ["alpha"], "B": ["beta"], "O": "UNION", "D": "alpha_beta"}
         })
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual(response.json()["status"], "completed")
-        self.assertEqual(response.json()["name"], "alpha_beta")
+        self.assertIn("text/event-stream", response.headers["content-type"])
+        self.assertIn("event: progress", response.text)
+        self.assertIn("Running UNION alpha_beta", response.text)
+        self.assertIn("Graphs saved for alpha_beta", response.text)
+        self.assertIn("event: completed", response.text)
+        self.assertIn('"name": "alpha_beta"', response.text)
 
         graph = self.client.get("/get_graph_data", params={"layout": "force", "file": "alpha_beta"})
         self.assertEqual(graph.status_code, 200, graph.text)
@@ -172,6 +208,14 @@ class TestFastAPIServer(unittest.TestCase):
 
         files = self.client.get("/available_files").json()
         self.assertIn("alpha_beta", files)
+
+    def test_unknown_operation_streams_error(self):
+        response = self.client.post("/", json={
+            "operation": {"A": ["alpha"], "B": ["beta"], "O": "NOPE", "D": "unused"}
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn("event: error", response.text)
+        self.assertIn("Unknown operation", response.text)
 
 
 if __name__ == "__main__":

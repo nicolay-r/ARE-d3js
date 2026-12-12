@@ -156,7 +156,7 @@
                         <small class="form-text text-muted">Dataset name for pasted text:</small>
                         <input type="text" class="form-control" name="dataset_name" id="dataset_name" value="example">
                         <button id="submit_data_BTN" type="submit" class="btn btn-warning" style="margin-top: 8px; width: 100%;">Upload</button>
-                        <pre id="import_progress" style="border: 1px solid lightgrey; min-height: 4em; max-height: 12em; overflow: auto; white-space: pre-wrap; font-size: 11px; margin-top: 8px;"></pre>
+                        <div id="import_progress" style="margin-top: 8px;"></div>
                         <hr>
                         <div>
                             <h4>ARElight settings:</h4>
@@ -276,7 +276,7 @@
                     <div>
                         <h4>Generate new datasets with graph operations:</h4>
                     </div>
-                    <form method=post enctype=multipart/form-data>
+                    <form method=post enctype=multipart/form-data onsubmit="return false">
 
                         <div class="row">
                             <div class="col-md-12">
@@ -339,9 +339,10 @@
 
                         <div class="row">
                             <div class="col-md-12">
-                                <button class="btn btn-light btn-secondary generate-btn" onclick="OperationGenerate()">
+                                <button type="button" class="btn btn-light btn-secondary generate-btn" onclick="OperationGenerate()">
                                     Generate
                                 </button>
+                                <pre id="operation_progress" class="job-log" style="border: 1px solid lightgrey; min-height: 4em; max-height: 12em; overflow: auto; white-space: pre-wrap; font-size: 11px; margin-top: 8px;"></pre>
                             </div>
                         </div>
                     </form>
@@ -396,72 +397,125 @@
         submitButton.disabled = !(hasFile || hasText);
     }
 
+    function clearProgress() {
+        document.querySelectorAll(".job-log").forEach(function (box) {
+            box.textContent = "";
+        });
+        var bars = document.getElementById("import_progress");
+        if (bars) {
+            bars.innerHTML = "";
+        }
+    }
+
     function appendProgress(line) {
-        var box = document.getElementById('import_progress');
-        box.textContent += (box.textContent ? "\n" : "") + line;
-        box.scrollTop = box.scrollHeight;
+        document.querySelectorAll(".job-log").forEach(function (box) {
+            box.textContent += (box.textContent ? "\n" : "") + line;
+            box.scrollTop = box.scrollHeight;
+        });
+    }
+
+    function stagePercent(meta) {
+        var batchCount = Number(meta.batch_count) || 0;
+        if (batchCount <= 0) {
+            return 0;
+        }
+        var total = Number(meta.total);
+        var done = Number(meta.done) || 0;
+        var inner = (!total || total <= 0) ? 0 : Math.max(0, Math.min(1, done / total));
+        var index = meta.index != null ? Number(meta.index) : (Number(meta.batch_index) || 0);
+        var percent = Math.round(100 * (index + inner) / batchCount);
+        return percent > 100 ? 100 : percent;
+    }
+
+    function setStageProgress(meta) {
+        var root = document.getElementById("import_progress");
+        if (!root || !meta) {
+            return;
+        }
+        var stage = meta.stage;
+        var value = stagePercent(meta);
+        var key = "bar-" + String(stage).replace(/[^a-zA-Z0-9_-]/g, "_");
+        var row = document.getElementById(key);
+        if (!row) {
+            row = document.createElement("div");
+            row.id = key;
+            row.innerHTML = '<div class="stage-name" style="font-size:11px; margin-bottom:2px;"></div>'
+                + '<div class="progress" style="height:8px; margin-bottom:6px;">'
+                + '<div class="progress-bar" style="width:0;"></div></div>';
+            root.appendChild(row);
+        }
+        row.querySelector(".stage-name").textContent = stage + " " + value + "%";
+        row.querySelector(".progress-bar").style.width = value + "%";
+    }
+
+    function readEventStream(response, onEvent) {
+        if (!response.ok || !response.body) {
+            throw new Error("Request failed");
+        }
+        var reader = response.body.getReader();
+        var decoder = new TextDecoder();
+        var pending = "";
+
+        function takeEvents() {
+            var blocks = pending.split("\n\n");
+            pending = blocks.pop();
+            blocks.forEach(function (block) {
+                var eventName = "message";
+                var data = "";
+                block.split("\n").forEach(function (line) {
+                    if (line.indexOf("event:") === 0) {
+                        eventName = line.slice(6).trim();
+                    } else if (line.indexOf("data:") === 0) {
+                        data += line.slice(5).trim();
+                    }
+                });
+                if (!data) {
+                    return;
+                }
+                onEvent(eventName, JSON.parse(data));
+            });
+        }
+
+        function readMore() {
+            return reader.read().then(function (result) {
+                if (result.done) {
+                    pending += "\n\n";
+                    takeEvents();
+                    return;
+                }
+                pending += decoder.decode(result.value, {stream: true});
+                takeEvents();
+                return readMore();
+            });
+        }
+
+        return readMore();
     }
 
     function submitImport(event) {
         event.preventDefault();
         var form = document.getElementById('import_form');
         var submitButton = document.getElementById('submit_data_BTN');
-        var progress = document.getElementById('import_progress');
-        progress.textContent = "";
+        clearProgress();
         submitButton.disabled = true;
 
         fetch("/stream-with-post", {method: "POST", body: new FormData(form)})
             .then(function (response) {
-                if (!response.ok || !response.body) {
-                    throw new Error("Request failed");
-                }
-                var reader = response.body.getReader();
-                var decoder = new TextDecoder();
-                var pending = "";
-
-                function takeEvents() {
-                    var blocks = pending.split("\n\n");
-                    pending = blocks.pop();
-                    blocks.forEach(function (block) {
-                        var eventName = "message";
-                        var data = "";
-                        block.split("\n").forEach(function (line) {
-                            if (line.indexOf("event:") === 0) {
-                                eventName = line.slice(6).trim();
-                            } else if (line.indexOf("data:") === 0) {
-                                data += line.slice(5).trim();
-                            }
-                        });
-                        if (!data) {
-                            return;
-                        }
-                        var payload = JSON.parse(data);
-                        if (eventName === "progress") {
-                            appendProgress(payload.message);
-                        } else if (eventName === "completed") {
-                            appendProgress("Completed " + payload.collection);
-                            showCompletedDataset(payload.collection);
-                        } else if (eventName === "error") {
-                            appendProgress(payload.error);
-                        }
-                    });
-                }
-
-                function readMore() {
-                    return reader.read().then(function (result) {
-                        if (result.done) {
-                            pending += "\n\n";
-                            takeEvents();
-                            checkImportReady();
-                            return;
-                        }
-                        pending += decoder.decode(result.value, {stream: true});
-                        takeEvents();
-                        return readMore();
-                    });
-                }
-
-                return readMore();
+                return readEventStream(response, function (eventName, payload) {
+                    if (eventName === "progress" && payload.stage != null) {
+                        setStageProgress(payload);
+                    } else if (eventName === "progress") {
+                        appendProgress(payload.message);
+                    } else if (eventName === "completed") {
+                        appendProgress("Completed " + payload.collection);
+                        showCompletedDataset(payload.collection);
+                    } else if (eventName === "error") {
+                        appendProgress(payload.error);
+                    }
+                });
+            })
+            .then(function () {
+                checkImportReady();
             })
             .catch(function (error) {
                 appendProgress(String(error));
@@ -505,24 +559,43 @@
     // SERVER REQUESTS
     //////////////////////////////////////////////////////////////////////////////
     function UPLOAD_DATA(data) {
+        var button = document.querySelector(".generate-btn");
+        if (button) {
+            button.disabled = true;
+        }
+        clearProgress();
         fetch('/', {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
             },
-            body: JSON.stringify(data),  // <<--- This is correct way to send JSON data in POST request body
+            body: JSON.stringify(data),
         })
-            .then(response => response.json())
-            .then(data => {
-                console.log('Success:', data);
-                if (data && data.name) {
-                    showCompletedDataset(data.name);
-                } else {
-                    updateListOfFiles();
-                }
+            .then(function (response) {
+                return readEventStream(response, function (eventName, payload) {
+                    if (eventName === "progress" && payload.stage != null) {
+                        setStageProgress(payload);
+                    } else if (eventName === "progress") {
+                        appendProgress(payload.message);
+                    } else if (eventName === "completed") {
+                        appendProgress("Completed " + payload.name);
+                        if (payload.name) {
+                            showCompletedDataset(payload.name);
+                        } else {
+                            updateListOfFiles();
+                        }
+                    } else if (eventName === "error") {
+                        appendProgress(payload.error);
+                    }
+                });
             })
-            .catch((error) => {
-                console.error('Error:', error);
+            .catch(function (error) {
+                appendProgress(String(error));
+            })
+            .then(function () {
+                if (button) {
+                    button.disabled = false;
+                }
             });
     }
 
@@ -683,13 +756,13 @@
         // Iterate over all child divs in the selected files container
         selectedFilesContainer_A.childNodes.forEach(function (node) {
             if (node.nodeType === Node.ELEMENT_NODE) { // Ensure it's an element node
-                var text = node.childNodes[0].textContent; // Get the text excluding the button
+                var text = node.childNodes[0].textContent.trim(); // Get the text excluding the button
                 selectedFilesArray_A.push(text);
             }
         });
         selectedFilesContainer_B.childNodes.forEach(function (node) {
             if (node.nodeType === Node.ELEMENT_NODE) { // Ensure it's an element node
-                var text = node.childNodes[0].textContent; // Get the text excluding the button
+                var text = node.childNodes[0].textContent.trim(); // Get the text excluding the button
                 selectedFilesArray_B.push(text);
             }
         });

@@ -287,12 +287,14 @@ def run_operation(path_a, path_b, operation, collection_name, description):
         }))
 
 
-def _combine_graphs(names, label):
+def _combine_graphs(names, label, progress=None):
     paths = [_graph_path(name) for name in names]
     if len(paths) == 1:
         return paths[0]
+    if progress is not None:
+        progress("Combining {0}".format("+".join(names)))
     current = paths[0]
-    for index, nxt in enumerate(paths[1:], start=1):
+    for nxt in paths[1:]:
         for _ in run_operation(current, nxt, OP_UNION, label, label):
             pass
         current = _graph_path(label)
@@ -357,6 +359,12 @@ def run_inference(filepath, options, progress=None):
 
         parser_spec = str(_opt(options, "sentence_parser", "nltk:english"))
         parser_framework, parser_language = parser_spec.split(":", 1)
+        if parser_framework == "nltk":
+            sentence_parser = {
+                "provider": (join(DEMO_DIR, "nltk_provider.py"), {"language": parser_language}),
+            }
+        else:
+            sentence_parser = create_sentence_parser(framework=parser_framework, language=parser_language)
 
         collection_target_func = lambda data_type: join(
             output_dir, "-".join([collection_name, data_type.name.lower()]))
@@ -379,7 +387,7 @@ def run_inference(filepath, options, progress=None):
                 "terms_per_context": _opt_int(options, "terms_per_context", 50),
                 "docs_limit": _opt_int(options, "docs_limit", None),
                 "synonyms_filepath": _opt(options, "synonyms_filepath"),
-                "parser": create_sentence_parser(framework=parser_framework, language=parser_language),
+                "parser": sentence_parser,
                 "collection_target_func": collection_target_func,
             },
             predict_filepath=join(output_dir, "-".join([collection_name, "test"])) + predict_extension,
@@ -414,14 +422,27 @@ def run_inference(filepath, options, progress=None):
             "predict_reader": predict_reader,
         })
 
+        def on_progress(done, total, stage, index, batch_count):
+            if progress is None:
+                return
+            progress({
+                "stage": stage,
+                "index": index,
+                "batch_count": batch_count,
+                "done": 0 if done is None else done,
+                "total": 0 if total is None else total,
+            })
+
         report("Sampling and inference")
         pipeline_ctx = PipelineContext(merge_dictionaries(settings))
         for _ in InDepthPipelineLauncher.run(
                 pipeline=pipeline,
                 pipeline_ctx=pipeline_ctx,
                 src_key="doc_ids",
-                batch_size=pipeline_ctx.provide("batch_size")):
+                batch_size=pipeline_ctx.provide("batch_size"),
+                item_progress=on_progress):
             pass
+        on_progress(0, 1, "graphs", 0, 1)
         BasePipelineLauncher.run(
             pipeline=[
                 D3jsGraphsBackendPipelineItem(graph_min_links=1, weights=True),
@@ -429,6 +450,7 @@ def run_inference(filepath, options, progress=None):
             ],
             pipeline_ctx=pipeline_ctx,
             has_input=False)
+        on_progress(1, 1, "graphs", 0, 1)
         report("Graphs saved for {0}".format(collection_name))
         __update_data_status__(collection_name, "completed")
         return collection_name
@@ -600,13 +622,17 @@ async def get_details(request: Request):
     return {"results": results}
 
 
-def _run_posted_operation(payload):
+def _run_posted_operation(payload, progress=None):
+    def report(message):
+        if progress is not None:
+            progress(message)
+
     operation = payload["operation"]
     op_name = operation["O"]
     if op_name not in (OP_UNION, OP_INTERSECTION, OP_DIFFERENCE):
-        return JSONResponse({"error": "Unknown operation"}, status_code=400)
+        raise ValueError("Unknown operation")
     if not operation.get("A") or not operation.get("B"):
-        return JSONResponse({"error": "Select datasets A and B"}, status_code=400)
+        raise ValueError("Select datasets A and B")
 
     a_names = [basename(name) for name in operation["A"]]
     b_names = [basename(name) for name in operation["B"]]
@@ -616,12 +642,13 @@ def _run_posted_operation(payload):
     else:
         new_name = "__".join(["+".join(a_names), op_name, "+".join(b_names)])
 
-    path_a = _combine_graphs(a_names, "temporary_A")
-    path_b = _combine_graphs(b_names, "temporary_B")
+    path_a = _combine_graphs(a_names, "temporary_A", progress)
+    path_b = _combine_graphs(b_names, "temporary_B", progress)
     description = "___".join(["+".join(a_names), op_name, "+".join(b_names)])
-    # TODO. This is where we have to send notifications about the progress.
+    report("Running {0} {1}".format(op_name, new_name))
     for _ in run_operation(path_a, path_b, op_name, new_name, description):
         pass
+    report("Graphs saved for {0}".format(new_name))
     __set_data_status__(new_name, {"data_status": "completed", "operation": op_name})
     return {"status": "completed", "name": new_name}
 
@@ -653,6 +680,34 @@ async def _read_import(form):
     return None
 
 
+async def _sse_from_thread(func, args, completed):
+    """ Run `func(*args, progress=...)` in a thread and yield its events. """
+    loop = asyncio.get_running_loop()
+    queue = asyncio.Queue()
+
+    def progress(message):
+        payload = message if isinstance(message, dict) else {"message": message}
+        loop.call_soon_threadsafe(queue.put_nowait, ("progress", payload))
+
+    async def work():
+        try:
+            result = await asyncio.to_thread(func, *args, progress=progress)
+            await queue.put(("completed", completed(result)))
+        except Exception as exc:
+            await queue.put(("error", {"status": "error", "error": str(exc)}))
+        finally:
+            await queue.put(None)
+
+    task = asyncio.create_task(work())
+    while True:
+        item = await queue.get()
+        if item is None:
+            break
+        kind, payload = item
+        yield _sse(kind, payload)
+    await task
+
+
 @app.post("/stream-with-post")
 async def stream_with_post(request: Request):
     """ Stream progress while `run_inference` handles the import form. """
@@ -669,44 +724,22 @@ async def stream_with_post(request: Request):
         stored["inference_api"] = "API_TOKEN" if inference_api_key() else ""
     __set_data_status__(stem, {**stored, "data_status": "processing"})
 
-    async def events():
-        loop = asyncio.get_running_loop()
-        queue = asyncio.Queue()
+    def completed(name, fallback=stem):
+        collection = name if isinstance(name, str) and name else fallback
+        return {"status": "completed", "collection": collection}
 
-        def progress(message):
-            loop.call_soon_threadsafe(queue.put_nowait, ("progress", {"message": message}))
-
-        async def work():
-            try:
-                name = await asyncio.to_thread(run_inference, file_path, options, progress)
-                collection = name if isinstance(name, str) and name else stem
-                await queue.put(("completed", {"status": "completed", "collection": collection}))
-            except Exception as exc:
-                await queue.put(("error", {"status": "error", "error": str(exc)}))
-            finally:
-                await queue.put(None)
-
-        task = asyncio.create_task(work())
-        while True:
-            item = await queue.get()
-            if item is None:
-                break
-            kind, payload = item
-            yield _sse(kind, payload)
-        await task
-
-    return StreamingResponse(events(), media_type="text/event-stream")
+    return StreamingResponse(
+        _sse_from_thread(run_inference, (file_path, options), completed),
+        media_type="text/event-stream")
 
 
 @app.api_route("/", methods=["GET", "POST"])
 async def upload_file(request: Request):
     if request.method == "POST" and "application/json" in request.headers.get("content-type", ""):
-        try:
-            return _run_posted_operation(await request.json())
-        except FileNotFoundError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=404)
-        except Exception as exc:
-            return JSONResponse({"error": str(exc)}, status_code=500)
+        payload = await request.json()
+        return StreamingResponse(
+            _sse_from_thread(_run_posted_operation, (payload,), lambda result: result),
+            media_type="text/event-stream")
 
     return HTMLResponse(__get_html_template__())
 
